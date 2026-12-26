@@ -167,7 +167,8 @@ def test_cli_list_measure_render(tmp_path, capsys):
     assert data["preset"] == "early-warning-race"
     png = tmp_path / "f.png"
     assert main(["render", "--preset", "volcanic-magma-chamber", "--out", str(png), "--width", "480", "--height", "270"]) == 0
-    assert Image.open(png).size == (480, 270)
+    with Image.open(png) as image:
+        assert image.size == (480, 270)
 
 
 def test_studio_html_and_query():

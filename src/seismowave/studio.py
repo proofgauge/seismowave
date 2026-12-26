@@ -58,6 +58,15 @@ def build_studio_html() -> str:
  .card { background:#080e1d; border:1px solid var(--border); border-radius:6px; padding:10px; }
  .card .k { font-size:10px; color:var(--muted); } .card .v { font-size:14px; font-weight:bold; margin-top:4px; }
  #status { font-size:12px; color:var(--muted); margin-top:10px; }
+
+@media (max-width: 920px) {
+  header { flex-wrap: wrap; gap: 8px; padding: 14px; }
+  main { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 12px; }
+  main > *, label, input, select { min-width: 0; }
+  .metrics { grid-template-columns: repeat(auto-fit, minmax(min(138px, 100%), 1fr)); }
+  .card { overflow-wrap: anywhere; }
+  .preview img { min-height: 0; height: auto; }
+}
 </style></head><body>
 <header><h1>SEISMOWAVE STUDIO</h1><span>Virieux staggered-grid elastic FDTD &middot; P = div v &middot; S = curl v</span></header>
 <main>
@@ -65,15 +74,15 @@ def build_studio_html() -> str:
   <label for="preset">Preset</label><select id="preset">"""
         + options
         + """</select>
-  <label>Hypocentre Depth (km) <strong id="v_depth"></strong></label>
+  <label for="depth">Hypocentre Depth (km) <strong id="v_depth"></strong></label>
   <input id="depth" type="range" min="1" max="40" step="0.5" />
-  <label>Fault Dip (deg) <strong id="v_dip"></strong></label>
+  <label for="dip">Fault Dip (deg) <strong id="v_dip"></strong></label>
   <input id="dip" type="range" min="0" max="90" step="1" />
-  <label>Basin Softness Vs (km/s) <strong id="v_basin"></strong></label>
+  <label for="basin_vs">Basin Softness Vs (km/s) <strong id="v_basin"></strong></label>
   <input id="basin_vs" type="range" min="0.3" max="1.6" step="0.05" />
-  <label>Source Frequency (Hz) <strong id="v_freq"></strong></label>
+  <label for="freq">Source Frequency (Hz) <strong id="v_freq"></strong></label>
   <input id="freq" type="range" min="0.3" max="2.5" step="0.05" />
-  <label>Snapshot Time (s) <strong id="v_time"></strong></label>
+  <label for="time">Snapshot Time (s) <strong id="v_time"></strong></label>
   <input id="time" type="range" min="0" max="26" step="0.25" />
   <label for="mode">Display Mode</label><select id="mode">"""
         + modes
