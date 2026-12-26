@@ -39,6 +39,7 @@ def build_studio_html() -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>seismowave studio</title>
 <style>
+:root { color-scheme: dark; }
  :root { --bg:#060912; --panel:#0c1222; --border:#243456; --text:#eef4ff; --muted:#8fa3bf; --p:#3ce6ff; --s:#ff4656; }
  * { box-sizing: border-box; }
  body { margin:0; font-family: ui-monospace, Menlo, monospace; background:var(--bg); color:var(--text); }
