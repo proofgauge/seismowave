@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from seismowave import _gif
 from seismowave.physics import ElasticSolver, SimResult, first_arrival, run_simulation
 from seismowave.presets import PRESET_ORDER, PresetSpec, build_model, get_preset
 
@@ -585,6 +586,7 @@ def render_demo_gif(
     frames_per_preset: int = 40,
 ) -> Path:
     """Animated GIF of live P/S propagation (early-warning race) and basin resonance."""
+    _gif.validate(frames_per_preset * len(presets), fps)
     frames: list[Image.Image] = []
     for pid in presets:
         res = simulate(pid, None, 60)
@@ -592,15 +594,5 @@ def render_demo_gif(
         for k in idx:
             panel = render_panel(pid, t=float(res.times[k]), width=width * 2, height=height * 2)
             frames.append(panel.resize((width, height), Image.Resampling.LANCZOS))
-    path = Path(out)
-    path.parent.mkdir(parents=True, exist_ok=True)
     pal = [f.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for f in frames]
-    pal[0].save(
-        path,
-        save_all=True,
-        append_images=pal[1:],
-        duration=int(1000 / fps),
-        loop=0,
-        optimize=True,
-    )
-    return path
+    return _gif.save(out, pal, fps)
