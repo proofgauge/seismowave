@@ -44,6 +44,24 @@ latency or alert model. **The S−P interval does not predict usable warning tim
   `far_station_sp_gap_s` replaces the old name `far_station_sp_lead_s`, which is retained
   as an alias for existing JSON readers.
 
+### Reproduce a receiver measurement
+
+```bash
+seismowave measure --preset layered-moho --json --traces > receivers.json
+```
+
+The optional `traces` object contains a common `time_s` vector, a
+`station_order` list and two component arrays, `vx` and `vz`. Each row is
+one receiver in relative synthetic units. For a non-silent trace, take
+`hypot(vx, vz)` and locate the first sample reaching 6% of that row's peak
+to reproduce `trace_onset_s`.
+
+The solver chooses a uniform time step no larger than the requested Courant
+step so the final timestamp equals the requested duration. Measurement keeps
+only the last full wavefield and all receiver samples. Snapshot count affects
+image storage independently of receiver sampling. Integer-valued speed and
+density arrays are promoted before computing the elastic moduli.
+
 ### Check a layered example
 
 ```python

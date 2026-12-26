@@ -43,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("list", help="List all geological presets")
 
     p_m = sub.add_parser("measure", help="Estimate P/S arrivals and measure synthetic receiver traces")
+    p_m.add_argument("--traces", action="store_true", help="Include synthetic receiver samples in JSON")
     _add_overrides(p_m)
     p_m.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
 
@@ -72,14 +73,33 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+def _run(args) -> int:
     if args.command == "list":
         for spec in list_presets():
             print(f"{spec.preset_id:24s}  {spec.title:34s}  {spec.width_km:5.0f} x {spec.depth_km:4.0f} km  {spec.subtitle}")
         return 0
     if args.command == "measure":
-        res = simulate(args.preset, _overrides(args))
+        if args.traces and not args.as_json:
+            raise ValueError("--traces requires --json")
+        # Measurement needs every station sample but only the final wavefield.
+        res = simulate(args.preset, _overrides(args), 1)
         m = measure(res)
+        if args.traces:
+            m["traces"] = {
+                "time_s": res.t_rec.tolist(),
+                "vx": res.rec_vx.tolist(),
+                "vz": res.rec_vz.tolist(),
+                "station_order": [s["name"] for s in m["stations"]],
+                "amplitude_basis": "synthetic relative units",
+            }
         if args.as_json:
             print(json.dumps(m, indent=2, allow_nan=False))
         else:

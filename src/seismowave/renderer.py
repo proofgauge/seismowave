@@ -256,6 +256,8 @@ def _farthest(res: SimResult, picks: list[StationPick]) -> StationPick:
 
 
 def measure(res: SimResult) -> dict:
+    if not res.config.stations_km or not res.config.sources:
+        raise ValueError("Measurement requires at least one station and source")
     picks = pick_stations(res)
     vp, vs = reference_velocities(res)
     far = _farthest(res, picks)
@@ -311,7 +313,7 @@ def _simulate(preset_id: str, overrides_key: tuple, snapshots: int) -> SimResult
 
 
 def simulate(preset_id: str, overrides: dict | None = None, snapshots: int = 60) -> SimResult:
-    key = tuple(sorted((k, round(float(v), 4)) for k, v in (overrides or {}).items() if v is not None))
+    key = tuple(sorted((k, float(v)) for k, v in (overrides or {}).items() if v is not None))
     return _simulate(preset_id, key, snapshots)
 
 

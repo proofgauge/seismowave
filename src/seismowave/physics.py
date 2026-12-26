@@ -125,8 +125,24 @@ class ElasticSolver:
 
     def __init__(self, cfg: SimConfig) -> None:
         self.cfg = cfg
+        fields = cfg.vp, cfg.vs, cfg.rho
+        if any(np.iscomplexobj(f) or np.ndim(f) != 2 or f.shape != cfg.vp.shape for f in fields):
+            raise ValueError("Use matching real 2D arrays for Vp, Vs and density")
         nz, nx = cfg.nz, cfg.nx
-        vp, vs, rho = cfg.vp, cfg.vs, cfg.rho
+        if min(nz, nx) < 7:
+            raise ValueError("Use at least seven cells per axis for the source stencil")
+        # Promote before squaring or multiplying. Integer velocity and density
+        # arrays can otherwise overflow even for ordinary teaching examples.
+        vp, vs, rho = (np.asarray(f, dtype=np.float64) for f in fields)
+        if (any(not np.isfinite(f).all() for f in (vp, vs, rho))
+                or np.any(vs < 0) or np.any(vp <= vs) or np.any(rho <= 0)):
+            raise ValueError("Require finite Vp > Vs >= 0 and positive density")
+        if not all(0 < value < np.inf for value in (cfg.dx, cfg.courant, cfg.duration_s)):
+            raise ValueError("Use positive finite spacing, Courant factor and duration")
+        if any(not 0 < src.f0 < np.inf for src in cfg.sources):
+            raise ValueError("Source frequency must be positive and finite")
+        if any(not 0 <= x <= (nx - 1) * cfg.dx / 1000 for x in cfg.stations_km):
+            raise ValueError("Station lies outside the recording grid")
         self.mu = rho * vs**2
         self.lam = rho * vp**2 - 2.0 * self.mu
         self.lam2mu = self.lam + 2.0 * self.mu
@@ -146,7 +162,11 @@ class ElasticSolver:
         self.sxz = np.zeros((nz, nx))
 
         self.vp_max = float(vp.max())
-        self.dt = cfg.courant * cfl_limit(cfg.dx, self.vp_max)
+        # The requested Courant step is an upper bound. A uniform, slightly
+        # shorter step lands exactly on the end of the recording window.
+        dt_limit = cfg.courant * cfl_limit(cfg.dx, self.vp_max)
+        self.steps = max(1, int(np.ceil(cfg.duration_s / dt_limit)))
+        self.dt = cfg.duration_s / self.steps
         self.sponge = self._build_sponge()
         self.sub_sources = self.build_sources(cfg)
 
@@ -281,12 +301,12 @@ def run_simulation(cfg: SimConfig) -> SimResult:
     """Integrate the elastic wave equation, recording snapshots and station traces."""
     solver = ElasticSolver(cfg)
     dt, dx = solver.dt, cfg.dx
-    steps = int(np.ceil(cfg.duration_s / dt))
-    if cfg.snapshots < 1 or steps < 1:
-        raise ValueError("Use a positive duration and snapshot count")
-    snap_steps = set(np.rint(np.linspace(0, steps, cfg.snapshots)).astype(int))
-    if cfg.snapshots == 1:
-        snap_steps = {steps}
+    steps = solver.steps
+    if not isinstance(cfg.snapshots, (int, np.integer)) or cfg.snapshots < 1:
+        raise ValueError("Use a positive integer snapshot count")
+    count = min(steps + 1, cfg.snapshots)
+    snap_steps = np.array([steps]) if count == 1 else np.rint(np.linspace(0, steps, count)).astype(int)
+    t_rec = np.linspace(0, cfg.duration_s, steps + 1)
 
     st_i = [int(np.clip(round(x * 1000.0 / dx), 1, cfg.nx - 2)) for x in cfg.stations_km]
     rec_vx = np.zeros((len(st_i), steps + 1))
@@ -294,12 +314,10 @@ def run_simulation(cfg: SimConfig) -> SimResult:
     rec_div = np.zeros((len(st_i), steps + 1))
     rec_curl = np.zeros((len(st_i), steps + 1))
     j_st = min(cfg.nz - 2, max(2, round(800.0 / dx)))
-    times: list[float] = []
-    divs: list[np.ndarray] = []
-    curls: list[np.ndarray] = []
-    vxs: list[np.ndarray] = []
-    vzs: list[np.ndarray] = []
-    pres: list[np.ndarray] = []
+    # Allocate each requested field once. Building a second stacked copy
+    # of every field at return used to double the recording memory.
+    shape = (count, cfg.nz, cfg.nx)
+    divs, curls, vxs, vzs, pres = (np.empty(shape, dtype=np.float32) for _ in range(5))
 
     def record(n: int) -> None:
         for k, i in enumerate(st_i):
@@ -315,26 +333,27 @@ def run_simulation(cfg: SimConfig) -> SimResult:
                 for y in (j - 1, j) for x in (i - 1, i)
             ) / (4 * dx)
 
+    k = 0
     for n in range(steps + 1):
         if n:
             solver.step((n - 1) * dt)
             record(n)
-        if n in snap_steps:
-            times.append(n * dt)
-            divs.append(solver.divergence().astype(np.float32))
-            curls.append(solver.curl().astype(np.float32))
-            vxs.append(solver.vx.astype(np.float32))
-            vzs.append(solver.vz.astype(np.float32))
-            pres.append((-0.5 * (solver.sxx + solver.szz)).astype(np.float32))
+        if n == snap_steps[k]:
+            divs[k] = solver.divergence()
+            curls[k] = solver.curl()
+            vxs[k] = solver.vx
+            vzs[k] = solver.vz
+            pres[k] = -0.5 * (solver.sxx + solver.szz)
+            k += 1
 
     return SimResult(
-        times=np.asarray(times),
-        div=np.asarray(divs),
-        curl=np.asarray(curls),
-        vx_snap=np.asarray(vxs),
-        vz_snap=np.asarray(vzs),
-        stress=np.asarray(pres),
-        t_rec=np.arange(steps + 1) * dt,
+        times=t_rec[snap_steps],
+        div=divs,
+        curl=curls,
+        vx_snap=vxs,
+        vz_snap=vzs,
+        stress=pres,
+        t_rec=t_rec,
         rec_vx=rec_vx,
         rec_vz=rec_vz,
         rec_div=rec_div,
