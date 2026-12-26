@@ -121,12 +121,12 @@ async function refresh() {
   const resp = await fetch("/api/measure?" + qs);
   const m = await resp.json();
   if (my !== seq) return;
-  const far = m.stations[m.stations.length - 1];
+  const far = m.stations.find(s => s.name === m.far_station);
   const cards = [
     ["Vp", m.vp_km_s.toFixed(2) + " km/s"], ["Vs", m.vs_km_s.toFixed(2) + " km/s"],
-    ["S-P lead " + far.name, far.sp_gap_s.toFixed(2) + " s"], ["Far P arrival", far.t_p_s.toFixed(2) + " s"],
+    ["Model S-P gap " + far.name, far.sp_gap_s.toFixed(2) + " s"], ["Modeled P", far.t_p_s.toFixed(2) + " s"],
   ];
-  for (const s of m.stations) cards.push([s.name + " PGV", (s.pgv_rel * 100).toFixed(0) + "%"]);
+  for (const s of m.stations) cards.push([s.name + " PGV", s.pgv_rel === null ? "n/a" : (s.pgv_rel * 100).toFixed(0) + "%"]);
   if (m.basin_amplification) cards.push(["Basin amplification", "x" + m.basin_amplification.toFixed(2)]);
   document.getElementById("metrics").innerHTML = cards.map(c => '<div class="card"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>').join("");
   document.getElementById("status").textContent = "Ready";

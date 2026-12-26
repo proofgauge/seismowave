@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="List all geological presets")
 
-    p_m = sub.add_parser("measure", help="Compute arrivals, S-P early-warning lead time and PGV")
+    p_m = sub.add_parser("measure", help="Estimate P/S arrivals and measure synthetic receiver traces")
     _add_overrides(p_m)
     p_m.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
 
@@ -81,18 +81,23 @@ def main(argv: list[str] | None = None) -> int:
         res = simulate(args.preset, _overrides(args))
         m = measure(res)
         if args.as_json:
-            print(json.dumps(m, indent=2))
+            print(json.dumps(m, indent=2, allow_nan=False))
         else:
             print(f"=== {m['preset']} ===")
             print(f"Vp {m['vp_km_s']:.2f} km/s   Vs {m['vs_km_s']:.2f} km/s   Vp/Vs {m['vp_vs_ratio']:.2f}")
             print(f"dt {m['dt_s'] * 1000:.2f} ms   steps {m['steps']}   duration {m['duration_s']:.1f} s")
+            print("Modeled arrivals in seconds (* outside recording), trace onset at 6% of peak")
             for s in m["stations"]:
+                p_flag = " " if s["p_in_window"] else "*"
+                s_flag = " " if s["s_in_window"] else "*"
+                onset = f"{s['trace_onset_s']:.2f}" if s["trace_onset_s"] is not None else "n/a"
+                pgv = f"{s['pgv_rel'] * 100:.1f}%" if s["pgv_rel"] is not None else "n/a"
                 print(
-                    f"  {s['name']:12s} x={s['x_km']:6.1f} km  tP={s['t_p_s']:6.2f} s  tS={s['t_s_s']:6.2f} s"
-                    f"  S-P={s['sp_gap_s']:5.2f} s  PGV={s['pgv_rel'] * 100:5.1f}%"
+                    f"  {s['name']:12s} x={s['x_km']:6.1f} km  tP={s['t_p_s']:6.2f}{p_flag}"
+                    f"  tS={s['t_s_s']:6.2f}{s_flag}  S-P={s['sp_gap_s']:5.2f}  onset={onset}  PGV={pgv}"
                 )
-            print(f"Far-station early-warning lead (S-P): {m['far_station_sp_lead_s']:.2f} s")
-            if "basin_amplification" in m:
+            print(f"Modeled S-P gap at {m['far_station']}: {m['far_station_sp_gap_s']:.2f} s")
+            if m.get("basin_amplification") is not None:
                 print(f"Basin PGV amplification vs bedrock: x{m['basin_amplification']:.2f}")
         return 0
     if args.command == "render":

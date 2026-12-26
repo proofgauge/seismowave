@@ -116,6 +116,8 @@ class SimResult:
     dx: float
     steps: int
     config: SimConfig
+    # Keep derived fields with their owner. Evicting a simulation releases the arrays.
+    arrival_fields: tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)
 
 
 class ElasticSolver:
@@ -146,7 +148,7 @@ class ElasticSolver:
         self.vp_max = float(vp.max())
         self.dt = cfg.courant * cfl_limit(cfg.dx, self.vp_max)
         self.sponge = self._build_sponge()
-        self.sub_sources = self._build_sources()
+        self.sub_sources = self.build_sources(cfg)
 
     def _build_sponge(self) -> np.ndarray:
         cfg = self.cfg
@@ -159,8 +161,9 @@ class ElasticSolver:
         frac = np.clip((n - d) / max(n, 1), 0.0, 1.0)
         return np.exp(-cfg.sponge_strength * frac**2)
 
-    def _build_sources(self) -> list[dict]:
-        cfg = self.cfg
+    @staticmethod
+    def build_sources(cfg: SimConfig) -> list[dict]:
+        """Use identical source locations and rupture delays in both solvers."""
         out: list[dict] = []
         for src in cfg.sources:
             dip = np.radians(src.dip_deg)
@@ -279,14 +282,18 @@ def run_simulation(cfg: SimConfig) -> SimResult:
     solver = ElasticSolver(cfg)
     dt, dx = solver.dt, cfg.dx
     steps = int(np.ceil(cfg.duration_s / dt))
-    snap_steps = set(np.linspace(0, steps, cfg.snapshots + 1)[1:].astype(int).tolist())
+    if cfg.snapshots < 1 or steps < 1:
+        raise ValueError("Use a positive duration and snapshot count")
+    snap_steps = set(np.rint(np.linspace(0, steps, cfg.snapshots)).astype(int))
+    if cfg.snapshots == 1:
+        snap_steps = {steps}
 
     st_i = [int(np.clip(round(x * 1000.0 / dx), 1, cfg.nx - 2)) for x in cfg.stations_km]
     rec_vx = np.zeros((len(st_i), steps + 1))
     rec_vz = np.zeros((len(st_i), steps + 1))
     rec_div = np.zeros((len(st_i), steps + 1))
     rec_curl = np.zeros((len(st_i), steps + 1))
-    j_st = max(2, round(800.0 / dx))
+    j_st = min(cfg.nz - 2, max(2, round(800.0 / dx)))
     times: list[float] = []
     divs: list[np.ndarray] = []
     curls: list[np.ndarray] = []
@@ -298,19 +305,20 @@ def run_simulation(cfg: SimConfig) -> SimResult:
         for k, i in enumerate(st_i):
             rec_vx[k, n] = 0.5 * (solver.vx[0, i] + solver.vx[0, i - 1])
             rec_vz[k, n] = solver.vz[0, i]
-        if n % 2 == 0 or n == steps:
-            dv = solver.divergence()
-            cu = solver.curl()
-            for k, i in enumerate(st_i):
-                rec_div[k, n] = dv[j_st, i]
-                rec_curl[k, n] = cu[j_st, i]
-        else:
-            rec_div[:, n] = rec_div[:, n - 1]
-            rec_curl[:, n] = rec_curl[:, n - 1]
+            # Match divergence() and the four-corner curl() stencil at the
+            # station instead of copying every odd sample from its predecessor.
+            vx, vz = solver.vx, solver.vz
+            j = j_st
+            rec_div[k, n] = (vx[j, i] - vx[j, i - 1] + vz[j, i] - vz[j - 1, i]) / dx
+            rec_curl[k, n] = sum(
+                vx[y + 1, x] - vx[y, x] - vz[y, x + 1] + vz[y, x]
+                for y in (j - 1, j) for x in (i - 1, i)
+            ) / (4 * dx)
 
-    for n in range(1, steps + 1):
-        solver.step((n - 1) * dt)
-        record(n)
+    for n in range(steps + 1):
+        if n:
+            solver.step((n - 1) * dt)
+            record(n)
         if n in snap_steps:
             times.append(n * dt)
             divs.append(solver.divergence().astype(np.float32))

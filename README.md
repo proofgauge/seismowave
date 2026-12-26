@@ -22,7 +22,42 @@ with `mu = rho Vs^2`, `lambda = rho (Vp^2 - 2 Vs^2)` and density from Gardner's 
 
 Sources are moment tensors (double-couple with arbitrary dip, or isotropic explosion) driven by a Ricker wavelet; finite faults are chains of sub-sources rupturing at a fraction of the local `Vs`, which produces forward directivity.
 
-Wave types are separated with the Helmholtz decomposition: `P = div v` and `S = curl v`. Three surface stations record `vx(t)` and `vz(t)`; P and S arrival times come from an eikonal (fast-sweeping) first-arrival solve through the velocity model, giving the S-P early-warning lead time, and the peak ground velocity (PGV) is measured from the traces.
+The display separates compressional and shear motion with `P = div v` and `S = curl v`.
+Three receivers record velocity histories. Station amplitudes are relative to the largest peak
+in the synthetic recording. They have no calibration to physical ground motion.
+
+## Read the station measurements
+
+This is an educational simulation. It has no live seismic data, event detection, communication
+latency or alert model. **The S−P interval does not predict usable warning time.**
+
+- `t_p_s` and `t_s_s` are modeled surface arrivals. Fast sweeping solves the first-order
+  eikonal equation on the wavefield grid, with every rupture point, its source delay
+  and an illustrative pulse-onset offset of `0.55 / f0` seconds. P and S are solved separately.
+  The grid approximation can shift times near interfaces.
+- `trace_onset_s` is the first recorded sample reaching 6% of the receiver's peak
+  vector speed. It is an amplitude threshold, independent of the travel-time solution.
+  `p_in_window` and `s_in_window` indicate which modeled times fall within the recording.
+- `pgv_rel` uses the entire record. A silent record has no measurable relative peak or
+  onset and uses JSON `null`. A small threshold crossing can be sensitive to numerical noise.
+- `far_station` identifies the largest horizontal offset from the primary source.
+  `far_station_sp_gap_s` replaces the old name `far_station_sp_lead_s`, which is retained
+  as an alias for existing JSON readers.
+
+### Check a layered example
+
+```python
+import numpy as np
+from seismowave.renderer import eikonal_times
+
+speed = np.full((21, 21), 1000.0)  # m/s
+speed[:, 11:] = 5000.0
+times = eikonal_times(speed, 100, 0, 1, stride=1)
+print(times[10, 20])  # 1.2 s
+```
+
+The direct path crosses ten 100 m steps at 1000 m/s and ten at 5000 m/s.
+Using only the speed at the destination would incorrectly give 0.4 s.
 
 ## Presets
 
@@ -33,7 +68,7 @@ Wave types are separated with the Helmholtz decomposition: `P = div v` and `S = 
 | `strike-slip-rupture` | Shallow crustal fault with a propagating rupture front and forward-directivity pulse |
 | `volcanic-magma-chamber` | Low-velocity molten chamber scattering P waves and shadowing S waves |
 | `layered-moho` | Crust-mantle Moho: head-wave refraction `Pn` and wide-angle reflection `PmP` |
-| `early-warning-race` | High-contrast P vs S race with a three-station seismogram strip and early-warning countdown |
+| `early-warning-race` | Modeled P and S travel times alongside three simulated receiver traces |
 
 ## Install & CLI
 
@@ -53,7 +88,7 @@ seismowave studio            # http://127.0.0.1:8765
 
 ## Studio
 
-`seismowave studio` serves a dark-mode local web UI with controls for preset, hypocentre depth, fault dip, basin softness (`Vs`), source frequency, snapshot time and display mode, plus a play button and live telemetry (Vp, Vs, S-P lead time, station PGV, basin amplification).
+`seismowave studio` serves a dark-mode local web UI with controls for preset, hypocentre depth, fault dip, basin softness (`Vs`), source frequency, snapshot time and display mode, plus a play button and live telemetry (Vp, Vs, modeled S-P gap, station PGV, basin amplification).
 
 ## Development
 

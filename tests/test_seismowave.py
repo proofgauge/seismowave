@@ -71,7 +71,9 @@ def test_stable_below_cfl_and_unstable_above():
     ok = run_simulation(small_config(courant=0.9, duration=4.0))
     assert np.isfinite(ok.vz_snap).all()
     assert np.abs(ok.vz_snap).max() < 1e-3
-    bad = run_simulation(small_config(courant=1.15, duration=4.0))
+    # The above-limit run deliberately overflows the single-precision snapshots.
+    with np.errstate(over="ignore"):
+        bad = run_simulation(small_config(courant=1.15, duration=4.0))
     peak_ok = np.abs(ok.vz_snap).max()
     peak_bad = np.nanmax(np.abs(bad.vz_snap)) if np.isfinite(bad.vz_snap).any() else np.inf
     assert (not np.isfinite(bad.vz_snap).all()) or peak_bad > 1e3 * peak_ok
