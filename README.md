@@ -108,6 +108,22 @@ seismowave studio            # http://127.0.0.1:8765
 
 `seismowave studio` serves a dark-mode local web UI with controls for preset, hypocentre depth, fault dip, basin softness (`Vs`), source frequency, snapshot time and display mode, plus a play button and live telemetry (Vp, Vs, modeled S-P gap, station PGV, basin amplification).
 
+The first view runs the whole model. Changing the time or display mode can
+reuse the same cached wavefield. A change to the material or source can
+require another simulation. One tab sends at most one pair of image and
+measurement requests at a time. If you edit controls during a calculation,
+Studio finishes that pair and requests only the latest settings. It shows
+the image and measurements together. Playback waits for a complete pair
+before advancing. On failure the preview clears and **Retry** repeats
+the current settings.
+
+The solver reuses four small arrays for differences and products. Each
+holds at most 24,576 float64 values or one full row for wider grids.
+This bound applies only to temporary work arrays. Field, snapshot and
+cache storage still depend on the model. All velocity updates finish
+before stress updates begin. Grid spacing, time steps and precision
+remain unchanged.
+
 ## Development
 
 ```bash
@@ -127,6 +143,10 @@ To check the layout locally, start `seismowave studio` on the loopback address.
 With Node.js, Playwright and Chromium installed, run the command below in a
 second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
 The test checks the actual page at eight widths from 320 to 1280 pixels.
+It waits up to four minutes for the first simulated image, delays responses
+during playback, and checks recovery from a failed measurement.
+Set `STUDIO_BROWSER` to `firefox` or `webkit` to run the same test with
+that Playwright browser installed.
 Playwright is only needed for this test.
 
 ```sh

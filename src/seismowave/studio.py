@@ -47,7 +47,7 @@ def build_studio_html() -> str:
  header h1 { margin:0; font-size:16px; letter-spacing:.08em; }
  header span { color:var(--p); font-size:12px; }
  main { display:grid; grid-template-columns:310px 1fr; gap:16px; padding:16px 22px; max-width:1420px; margin:0 auto; }
- .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
+ .panel { min-width:0; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
  label { display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-top:12px; }
  label strong { color:var(--p); }
  select, input[type=range] { width:100%; margin-top:6px; }
@@ -88,9 +88,10 @@ def build_studio_html() -> str:
   <label for="mode">Display Mode</label><select id="mode">"""
         + modes
         + """</select>
-  <button id="play" type="button">Play / Pause</button>
+  <button id="play" type="button" aria-pressed="false">Play / Pause</button>
   <button id="resetBtn" type="button">Reset Preset Defaults</button>
-  <div id="status">Ready</div>
+  <div id="status" role="status">Ready</div>
+  <button id="retry" type="button" hidden>Retry</button>
  </section>
  <section class="panel preview"><img id="frame" alt="seismowave frame" /><div class="metrics" id="metrics"></div></section>
 </main>
@@ -99,7 +100,12 @@ const PRESETS = """
         + json.dumps(meta)
         + """;
 const ids = ["depth", "dip", "basin_vs", "freq", "time"];
-let timer = null, playing = null, seq = 0;
+const framePanel = document.querySelector(".preview");
+const play = document.getElementById("play");
+const retry = document.getElementById("retry");
+const statusLine = document.getElementById("status");
+let timer = null, tick = null, playing = false;
+let active = null, pending = null;
 function applyPresetDefaults() {
   const p = PRESETS[document.getElementById("preset").value];
   document.getElementById("depth").value = p.depth;
@@ -121,16 +127,10 @@ function queryString() {
   }
   return q.toString();
 }
-async function refresh() {
-  const my = ++seq;
-  const qs = queryString();
-  document.getElementById("status").textContent = "Simulating elastic wavefield...";
-  const img = new Image();
-  img.onload = function() { if (my === seq) { document.getElementById("frame").src = img.src; } };
-  img.src = "/api/render?" + qs;
+async function measurements(qs) {
   const resp = await fetch("/api/measure?" + qs);
+  if (!resp.ok) throw new Error("Measurement failed");
   const m = await resp.json();
-  if (my !== seq) return;
   const far = m.stations.find(s => s.name === m.far_station);
   const cards = [
     ["Vp", m.vp_km_s.toFixed(2) + " km/s"], ["Vs", m.vs_km_s.toFixed(2) + " km/s"],
@@ -138,23 +138,87 @@ async function refresh() {
   ];
   for (const s of m.stations) cards.push([s.name + " PGV", s.pgv_rel === null ? "n/a" : (s.pgv_rel * 100).toFixed(0) + "%"]);
   if (m.basin_amplification) cards.push(["Basin amplification", "x" + m.basin_amplification.toFixed(2)]);
-  document.getElementById("metrics").innerHTML = cards.map(c => '<div class="card"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>').join("");
-  document.getElementById("status").textContent = "Ready";
+  return cards.map(c => '<div class="card"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>').join("");
 }
-function schedule() { clearTimeout(timer); timer = setTimeout(refresh, 200); }
-document.getElementById("preset").addEventListener("change", applyPresetDefaults);
-document.getElementById("resetBtn").addEventListener("click", applyPresetDefaults);
-document.getElementById("mode").addEventListener("change", refresh);
-for (const id of ids) document.getElementById(id).addEventListener("input", schedule);
-document.getElementById("play").addEventListener("click", function() {
-  if (playing) { clearInterval(playing); playing = null; return; }
-  playing = setInterval(function() {
+function setPlaying(value) {
+  playing = value;
+  play.setAttribute("aria-pressed", String(playing));
+  scheduleNextFrame();
+}
+function scheduleNextFrame() {
+  clearTimeout(tick);
+  if (!playing || active !== null || pending !== null) return;
+  tick = setTimeout(() => {
     const t = document.getElementById("time");
-    let v = Number(t.value) + 0.5;
-    if (v > Number(t.max)) v = 0;
-    t.value = v;
+    const next = Number(t.value) + 0.5;
+    t.value = next > Number(t.max) ? 0 : next;
     refresh();
   }, 1500);
+}
+async function runPending() {
+  if (active !== null || pending === null || timer !== null) return;
+  active = pending;
+  pending = null;
+  const frame = document.getElementById("frame");
+  const metrics = document.getElementById("metrics");
+  try {
+    const img = new Image();
+    img.id = "frame";
+    img.alt = frame.alt;
+    img.src = "/api/render?" + active;
+    // A failed request can leave the other endpoint busy with the same
+    // simulation. Wait for both before starting another pair.
+    const [image, report] = await Promise.allSettled([img.decode(), measurements(active)]);
+    if (pending !== null) return;
+    if (image.status === "rejected" || report.status === "rejected") {
+      throw new Error("Incomplete preview");
+    }
+    frame.replaceWith(img);
+    metrics.innerHTML = report.value;
+    statusLine.textContent = "Ready";
+  } catch {
+    if (pending !== null) return;
+    setPlaying(false);
+    frame.removeAttribute("src");
+    metrics.replaceChildren();
+    statusLine.textContent = "Preview failed. Retry or adjust the settings.";
+    retry.hidden = false;
+  } finally {
+    active = null;
+    if (pending !== null) {
+      runPending();
+    } else {
+      framePanel.setAttribute("aria-busy", "false");
+      scheduleNextFrame();
+    }
+  }
+}
+function refresh(delay = 0) {
+  clearTimeout(timer);
+  clearTimeout(tick);
+  timer = null;
+  const qs = queryString();
+  statusLine.textContent = "Simulating elastic wavefield...";
+  framePanel.setAttribute("aria-busy", "true");
+  retry.hidden = true;
+  // Capture edits now, even during the debounce interval. Returning to
+  // the parameters already in flight can reuse that exact result.
+  pending = qs === active ? null : qs;
+  if (pending === null) return;
+  if (delay) {
+    timer = setTimeout(() => { timer = null; runPending(); }, delay);
+  } else {
+    runPending();
+  }
+}
+document.getElementById("preset").addEventListener("change", applyPresetDefaults);
+document.getElementById("resetBtn").addEventListener("click", applyPresetDefaults);
+document.getElementById("mode").addEventListener("change", () => refresh());
+for (const id of ids) document.getElementById(id).addEventListener("input", () => refresh(200));
+retry.addEventListener("click", () => refresh());
+play.addEventListener("click", () => {
+  if (!retry.hidden) refresh();
+  setPlaying(!playing);
 });
 applyPresetDefaults();
 </script></body></html>

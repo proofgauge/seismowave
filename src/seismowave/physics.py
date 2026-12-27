@@ -170,6 +170,15 @@ class ElasticSolver:
         self.sponge = self._build_sponge()
         self.sub_sources = self.build_sources(cfg)
 
+        # Bound temporary storage by splitting each independent update into
+        # row bands. A compact view also serves the staggered horizontal grid.
+        rows = max(1, min(nz - 1, 24576 // nx))
+        self._work = np.empty((4, rows, nx))
+        self._narrow = [
+            plane.ravel()[: rows * (nx - 1)].reshape(rows, nx - 1)
+            for plane in self._work[:3]
+        ]
+
     def _build_sponge(self) -> np.ndarray:
         cfg = self.cfg
         nz, nx, n = cfg.nz, cfg.nx, cfg.sponge_cells
@@ -234,32 +243,63 @@ class ElasticSolver:
         vx, vz, sxx, szz, sxz = self.vx, self.vz, self.sxx, self.szz, self.sxz
         c = dt / dx
 
-        # velocity update: stress at n -> velocity at n+1/2
-        dz_sxz = np.empty_like(vx)
-        dz_sxz[0, :] = 2.0 * sxz[0, :]  # image method: sxz is odd about the free surface
-        dz_sxz[1:, :] = sxz[1:, :] - sxz[:-1, :]
-        vx[:, :-1] += c * self.bx[:, :-1] * ((sxx[:, 1:] - sxx[:, :-1]) + dz_sxz[:, :-1])
-        vz[:-1, 1:] += c * self.bz[:-1, 1:] * (
-            (sxz[:-1, 1:] - sxz[:-1, :-1]) + (szz[1:, 1:] - szz[:-1, 1:])
-        )
+        # Velocity update. Keep the free surface separate for its odd image.
+        first = (sxx[0, 1:] - sxx[0, :-1]) + 2.0 * sxz[0, :-1]
+        vx[0, :-1] += c * self.bx[0, :-1] * first
+        rows = self._work.shape[1]
+        nz = vx.shape[0]
+        for start in range(1, nz, rows):
+            stop = min(nz, start + rows)
+            below = slice(start, stop)
+            above = slice(start - 1, stop - 1)
+            a, b, factor = (band[: stop - start] for band in self._narrow)
+            np.subtract(sxx[below, 1:], sxx[below, :-1], out=a)
+            np.subtract(sxz[below, :-1], sxz[above, :-1], out=b)
+            a += b
+            np.multiply(c, self.bx[below, :-1], out=factor)
+            np.multiply(factor, a, out=a)
+            vx[below, :-1] += a
 
-        # stress update: velocity at n+1/2 -> stress at n+1
-        dvx_dx = np.zeros_like(vx)
-        dvx_dx[:, 1:] = vx[:, 1:] - vx[:, :-1]
-        dvz_dz = np.zeros_like(vz)
-        dvz_dz[1:, :] = vz[1:, :] - vz[:-1, :]
-        sxx[1:] += c * (self.lam2mu[1:] * dvx_dx[1:] + self.lam[1:] * dvz_dz[1:])
-        szz[1:] += c * (self.lam[1:] * dvx_dx[1:] + self.lam2mu[1:] * dvz_dz[1:])
+            np.subtract(sxz[above, 1:], sxz[above, :-1], out=a)
+            np.subtract(szz[below, 1:], szz[above, 1:], out=b)
+            a += b
+            np.multiply(c, self.bz[above, 1:], out=factor)
+            np.multiply(factor, a, out=a)
+            vz[above, 1:] += a
+
+        # Complete both velocity fields before updating any stress.
+        for start in range(1, nz, rows):
+            stop = min(nz, start + rows)
+            below = slice(start, stop)
+            above = slice(start - 1, stop - 1)
+            p, q, dvx_dx, dvz_dz = self._work[:, : stop - start]
+            dvx_dx[:, 0] = 0.0
+            np.subtract(vx[below, 1:], vx[below, :-1], out=dvx_dx[:, 1:])
+            np.subtract(vz[below], vz[above], out=dvz_dz)
+            for stress, x_factor, z_factor in (
+                (sxx, self.lam2mu, self.lam), (szz, self.lam, self.lam2mu)
+            ):
+                np.multiply(x_factor[below], dvx_dx, out=p)
+                np.multiply(z_factor[below], dvz_dz, out=q)
+                p += q
+                np.multiply(c, p, out=p)
+                stress[below] += p
+
+            a, b, factor = (band[: stop - start] for band in self._narrow)
+            np.subtract(vx[below, :-1], vx[above, :-1], out=a)
+            np.subtract(vz[above, 1:], vz[above, :-1], out=b)
+            a += b
+            np.multiply(c, self.mu_xz[above, :-1], out=factor)
+            np.multiply(factor, a, out=a)
+            sxz[above, :-1] += a
+
         # free surface szz = 0  =>  d(sxx)/dt = 4 mu (lam + mu) / (lam + 2 mu) * dvx/dx
         surf = 4.0 * self.mu[0] * (self.lam[0] + self.mu[0]) / self.lam2mu[0]
-        sxx[0] += c * surf * dvx_dx[0]
+        dvx = self._work[0, 0]
+        dvx[0] = 0.0
+        np.subtract(vx[0, 1:], vx[0, :-1], out=dvx[1:])
+        sxx[0] += c * surf * dvx
         szz[0] = 0.0
-
-        dvx_dz = np.zeros_like(vx)
-        dvx_dz[:-1, :] = vx[1:, :] - vx[:-1, :]
-        dvz_dx = np.zeros_like(vz)
-        dvz_dx[:, :-1] = vz[:, 1:] - vz[:, :-1]
-        sxz[:-1, :-1] += c * self.mu_xz[:-1, :-1] * (dvx_dz[:-1, :-1] + dvz_dx[:-1, :-1])
 
         t_new = t + dt
         for s in self.sub_sources:
