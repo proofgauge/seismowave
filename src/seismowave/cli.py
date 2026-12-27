@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 
+from seismowave._output import PngOutput, check_output
 from seismowave.presets import PRESET_ORDER, list_presets
 from seismowave.renderer import (
     DISPLAY_MODES,
@@ -121,22 +121,21 @@ def _run(args) -> int:
                 print(f"Basin PGV amplification vs bedrock: x{m['basin_amplification']:.2f}")
         return 0
     if args.command == "render":
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
+        output = PngOutput(args.out)
         img = render_panel(
             args.preset, t=args.time, width=args.width, height=args.height, mode=args.mode, overrides=_overrides(args)
         )
-        img.save(out)
+        out = output.save(img)
         print(f"Saved {out} ({img.width}x{img.height})")
         return 0
     if args.command == "sheet":
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
+        output = PngOutput(args.out)
         img = render_proof_sheet(args.width, args.height)
-        img.save(out)
+        out = output.save(img)
         print(f"Saved {out} ({img.width}x{img.height})")
         return 0
     if args.command == "demo":
+        check_output(args.out, ".gif")
         out = render_demo_gif(args.out, width=args.width, height=args.height, fps=args.fps)
         print(f"Saved {out} ({out.stat().st_size / 1024 / 1024:.2f} MB)")
         return 0
