@@ -128,8 +128,8 @@ PRESETS: dict[str, PresetSpec] = {
     ),
     "early-warning-race": PresetSpec(
         preset_id="early-warning-race",
-        title="Earthquake Early-Warning Race",
-        subtitle="Fast cyan P-wave outruns the damaging crimson S-wave",
+        title="Modeled P and S Arrivals",
+        subtitle="Illustrative P and S propagation in a synthetic medium",
         width_km=90.0,
         depth_km=45.0,
         dx_m=150.0,

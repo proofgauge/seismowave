@@ -116,6 +116,8 @@ class SimResult:
     dx: float
     steps: int
     config: SimConfig
+    # Keep derived fields with their owner. Evicting a simulation releases the arrays.
+    arrival_fields: tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)
 
 
 class ElasticSolver:
@@ -123,8 +125,24 @@ class ElasticSolver:
 
     def __init__(self, cfg: SimConfig) -> None:
         self.cfg = cfg
+        fields = cfg.vp, cfg.vs, cfg.rho
+        if any(np.iscomplexobj(f) or np.ndim(f) != 2 or f.shape != cfg.vp.shape for f in fields):
+            raise ValueError("Use matching real 2D arrays for Vp, Vs and density")
         nz, nx = cfg.nz, cfg.nx
-        vp, vs, rho = cfg.vp, cfg.vs, cfg.rho
+        if min(nz, nx) < 7:
+            raise ValueError("Use at least seven cells per axis for the source stencil")
+        # Promote before squaring or multiplying. Integer velocity and density
+        # arrays can otherwise overflow even for ordinary teaching examples.
+        vp, vs, rho = (np.asarray(f, dtype=np.float64) for f in fields)
+        if (any(not np.isfinite(f).all() for f in (vp, vs, rho))
+                or np.any(vs < 0) or np.any(vp <= vs) or np.any(rho <= 0)):
+            raise ValueError("Require finite Vp > Vs >= 0 and positive density")
+        if not all(0 < value < np.inf for value in (cfg.dx, cfg.courant, cfg.duration_s)):
+            raise ValueError("Use positive finite spacing, Courant factor and duration")
+        if any(not 0 < src.f0 < np.inf for src in cfg.sources):
+            raise ValueError("Source frequency must be positive and finite")
+        if any(not 0 <= x <= (nx - 1) * cfg.dx / 1000 for x in cfg.stations_km):
+            raise ValueError("Station lies outside the recording grid")
         self.mu = rho * vs**2
         self.lam = rho * vp**2 - 2.0 * self.mu
         self.lam2mu = self.lam + 2.0 * self.mu
@@ -144,9 +162,22 @@ class ElasticSolver:
         self.sxz = np.zeros((nz, nx))
 
         self.vp_max = float(vp.max())
-        self.dt = cfg.courant * cfl_limit(cfg.dx, self.vp_max)
+        # The requested Courant step is an upper bound. A uniform, slightly
+        # shorter step lands exactly on the end of the recording window.
+        dt_limit = cfg.courant * cfl_limit(cfg.dx, self.vp_max)
+        self.steps = max(1, int(np.ceil(cfg.duration_s / dt_limit)))
+        self.dt = cfg.duration_s / self.steps
         self.sponge = self._build_sponge()
-        self.sub_sources = self._build_sources()
+        self.sub_sources = self.build_sources(cfg)
+
+        # Bound temporary storage by splitting each independent update into
+        # row bands. A compact view also serves the staggered horizontal grid.
+        rows = max(1, min(nz - 1, 24576 // nx))
+        self._work = np.empty((4, rows, nx))
+        self._narrow = [
+            plane.ravel()[: rows * (nx - 1)].reshape(rows, nx - 1)
+            for plane in self._work[:3]
+        ]
 
     def _build_sponge(self) -> np.ndarray:
         cfg = self.cfg
@@ -159,8 +190,9 @@ class ElasticSolver:
         frac = np.clip((n - d) / max(n, 1), 0.0, 1.0)
         return np.exp(-cfg.sponge_strength * frac**2)
 
-    def _build_sources(self) -> list[dict]:
-        cfg = self.cfg
+    @staticmethod
+    def build_sources(cfg: SimConfig) -> list[dict]:
+        """Use identical source locations and rupture delays in both solvers."""
         out: list[dict] = []
         for src in cfg.sources:
             dip = np.radians(src.dip_deg)
@@ -211,32 +243,63 @@ class ElasticSolver:
         vx, vz, sxx, szz, sxz = self.vx, self.vz, self.sxx, self.szz, self.sxz
         c = dt / dx
 
-        # velocity update: stress at n -> velocity at n+1/2
-        dz_sxz = np.empty_like(vx)
-        dz_sxz[0, :] = 2.0 * sxz[0, :]  # image method: sxz is odd about the free surface
-        dz_sxz[1:, :] = sxz[1:, :] - sxz[:-1, :]
-        vx[:, :-1] += c * self.bx[:, :-1] * ((sxx[:, 1:] - sxx[:, :-1]) + dz_sxz[:, :-1])
-        vz[:-1, 1:] += c * self.bz[:-1, 1:] * (
-            (sxz[:-1, 1:] - sxz[:-1, :-1]) + (szz[1:, 1:] - szz[:-1, 1:])
-        )
+        # Velocity update. Keep the free surface separate for its odd image.
+        first = (sxx[0, 1:] - sxx[0, :-1]) + 2.0 * sxz[0, :-1]
+        vx[0, :-1] += c * self.bx[0, :-1] * first
+        rows = self._work.shape[1]
+        nz = vx.shape[0]
+        for start in range(1, nz, rows):
+            stop = min(nz, start + rows)
+            below = slice(start, stop)
+            above = slice(start - 1, stop - 1)
+            a, b, factor = (band[: stop - start] for band in self._narrow)
+            np.subtract(sxx[below, 1:], sxx[below, :-1], out=a)
+            np.subtract(sxz[below, :-1], sxz[above, :-1], out=b)
+            a += b
+            np.multiply(c, self.bx[below, :-1], out=factor)
+            np.multiply(factor, a, out=a)
+            vx[below, :-1] += a
 
-        # stress update: velocity at n+1/2 -> stress at n+1
-        dvx_dx = np.zeros_like(vx)
-        dvx_dx[:, 1:] = vx[:, 1:] - vx[:, :-1]
-        dvz_dz = np.zeros_like(vz)
-        dvz_dz[1:, :] = vz[1:, :] - vz[:-1, :]
-        sxx[1:] += c * (self.lam2mu[1:] * dvx_dx[1:] + self.lam[1:] * dvz_dz[1:])
-        szz[1:] += c * (self.lam[1:] * dvx_dx[1:] + self.lam2mu[1:] * dvz_dz[1:])
+            np.subtract(sxz[above, 1:], sxz[above, :-1], out=a)
+            np.subtract(szz[below, 1:], szz[above, 1:], out=b)
+            a += b
+            np.multiply(c, self.bz[above, 1:], out=factor)
+            np.multiply(factor, a, out=a)
+            vz[above, 1:] += a
+
+        # Complete both velocity fields before updating any stress.
+        for start in range(1, nz, rows):
+            stop = min(nz, start + rows)
+            below = slice(start, stop)
+            above = slice(start - 1, stop - 1)
+            p, q, dvx_dx, dvz_dz = self._work[:, : stop - start]
+            dvx_dx[:, 0] = 0.0
+            np.subtract(vx[below, 1:], vx[below, :-1], out=dvx_dx[:, 1:])
+            np.subtract(vz[below], vz[above], out=dvz_dz)
+            for stress, x_factor, z_factor in (
+                (sxx, self.lam2mu, self.lam), (szz, self.lam, self.lam2mu)
+            ):
+                np.multiply(x_factor[below], dvx_dx, out=p)
+                np.multiply(z_factor[below], dvz_dz, out=q)
+                p += q
+                np.multiply(c, p, out=p)
+                stress[below] += p
+
+            a, b, factor = (band[: stop - start] for band in self._narrow)
+            np.subtract(vx[below, :-1], vx[above, :-1], out=a)
+            np.subtract(vz[above, 1:], vz[above, :-1], out=b)
+            a += b
+            np.multiply(c, self.mu_xz[above, :-1], out=factor)
+            np.multiply(factor, a, out=a)
+            sxz[above, :-1] += a
+
         # free surface szz = 0  =>  d(sxx)/dt = 4 mu (lam + mu) / (lam + 2 mu) * dvx/dx
         surf = 4.0 * self.mu[0] * (self.lam[0] + self.mu[0]) / self.lam2mu[0]
-        sxx[0] += c * surf * dvx_dx[0]
+        dvx = self._work[0, 0]
+        dvx[0] = 0.0
+        np.subtract(vx[0, 1:], vx[0, :-1], out=dvx[1:])
+        sxx[0] += c * surf * dvx
         szz[0] = 0.0
-
-        dvx_dz = np.zeros_like(vx)
-        dvx_dz[:-1, :] = vx[1:, :] - vx[:-1, :]
-        dvz_dx = np.zeros_like(vz)
-        dvz_dx[:, :-1] = vz[:, 1:] - vz[:, :-1]
-        sxz[:-1, :-1] += c * self.mu_xz[:-1, :-1] * (dvx_dz[:-1, :-1] + dvz_dx[:-1, :-1])
 
         t_new = t + dt
         for s in self.sub_sources:
@@ -278,55 +341,59 @@ def run_simulation(cfg: SimConfig) -> SimResult:
     """Integrate the elastic wave equation, recording snapshots and station traces."""
     solver = ElasticSolver(cfg)
     dt, dx = solver.dt, cfg.dx
-    steps = int(np.ceil(cfg.duration_s / dt))
-    snap_steps = set(np.linspace(0, steps, cfg.snapshots + 1)[1:].astype(int).tolist())
+    steps = solver.steps
+    if not isinstance(cfg.snapshots, (int, np.integer)) or cfg.snapshots < 1:
+        raise ValueError("Use a positive integer snapshot count")
+    count = min(steps + 1, cfg.snapshots)
+    snap_steps = np.array([steps]) if count == 1 else np.rint(np.linspace(0, steps, count)).astype(int)
+    t_rec = np.linspace(0, cfg.duration_s, steps + 1)
 
     st_i = [int(np.clip(round(x * 1000.0 / dx), 1, cfg.nx - 2)) for x in cfg.stations_km]
     rec_vx = np.zeros((len(st_i), steps + 1))
     rec_vz = np.zeros((len(st_i), steps + 1))
     rec_div = np.zeros((len(st_i), steps + 1))
     rec_curl = np.zeros((len(st_i), steps + 1))
-    j_st = max(2, round(800.0 / dx))
-    times: list[float] = []
-    divs: list[np.ndarray] = []
-    curls: list[np.ndarray] = []
-    vxs: list[np.ndarray] = []
-    vzs: list[np.ndarray] = []
-    pres: list[np.ndarray] = []
+    j_st = min(cfg.nz - 2, max(2, round(800.0 / dx)))
+    # Allocate each requested field once. Building a second stacked copy
+    # of every field at return used to double the recording memory.
+    shape = (count, cfg.nz, cfg.nx)
+    divs, curls, vxs, vzs, pres = (np.empty(shape, dtype=np.float32) for _ in range(5))
 
     def record(n: int) -> None:
         for k, i in enumerate(st_i):
             rec_vx[k, n] = 0.5 * (solver.vx[0, i] + solver.vx[0, i - 1])
             rec_vz[k, n] = solver.vz[0, i]
-        if n % 2 == 0 or n == steps:
-            dv = solver.divergence()
-            cu = solver.curl()
-            for k, i in enumerate(st_i):
-                rec_div[k, n] = dv[j_st, i]
-                rec_curl[k, n] = cu[j_st, i]
-        else:
-            rec_div[:, n] = rec_div[:, n - 1]
-            rec_curl[:, n] = rec_curl[:, n - 1]
+            # Match divergence() and the four-corner curl() stencil at the
+            # station instead of copying every odd sample from its predecessor.
+            vx, vz = solver.vx, solver.vz
+            j = j_st
+            rec_div[k, n] = (vx[j, i] - vx[j, i - 1] + vz[j, i] - vz[j - 1, i]) / dx
+            rec_curl[k, n] = sum(
+                vx[y + 1, x] - vx[y, x] - vz[y, x + 1] + vz[y, x]
+                for y in (j - 1, j) for x in (i - 1, i)
+            ) / (4 * dx)
 
-    for n in range(1, steps + 1):
-        solver.step((n - 1) * dt)
-        record(n)
-        if n in snap_steps:
-            times.append(n * dt)
-            divs.append(solver.divergence().astype(np.float32))
-            curls.append(solver.curl().astype(np.float32))
-            vxs.append(solver.vx.astype(np.float32))
-            vzs.append(solver.vz.astype(np.float32))
-            pres.append((-0.5 * (solver.sxx + solver.szz)).astype(np.float32))
+    k = 0
+    for n in range(steps + 1):
+        if n:
+            solver.step((n - 1) * dt)
+            record(n)
+        if n == snap_steps[k]:
+            divs[k] = solver.divergence()
+            curls[k] = solver.curl()
+            vxs[k] = solver.vx
+            vzs[k] = solver.vz
+            pres[k] = -0.5 * (solver.sxx + solver.szz)
+            k += 1
 
     return SimResult(
-        times=np.asarray(times),
-        div=np.asarray(divs),
-        curl=np.asarray(curls),
-        vx_snap=np.asarray(vxs),
-        vz_snap=np.asarray(vzs),
-        stress=np.asarray(pres),
-        t_rec=np.arange(steps + 1) * dt,
+        times=t_rec[snap_steps],
+        div=divs,
+        curl=curls,
+        vx_snap=vxs,
+        vz_snap=vzs,
+        stress=pres,
+        t_rec=t_rec,
         rec_vx=rec_vx,
         rec_vz=rec_vz,
         rec_div=rec_div,

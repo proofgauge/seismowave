@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from seismowave.physics import SimResult, first_arrival, run_simulation
+from seismowave import _gif
+from seismowave.physics import ElasticSolver, SimResult, first_arrival, run_simulation
 from seismowave.presets import PRESET_ORDER, PresetSpec, build_model, get_preset
 
 DISPLAY_MODES = ("dual", "velocity", "stress")
@@ -147,118 +148,91 @@ def _norm_env(a: np.ndarray, win: int) -> np.ndarray:
     return env / m if m > 0 else env
 
 
-def eikonal_times(v: np.ndarray, dx: float, sx_km: float, sz_km: float, sweeps: int = 4, stride: int = 2) -> np.ndarray:
-    """First-arrival travel-time field (s) from a point source by fast sweeping on the velocity grid.
+def _sweep(v: np.ndarray, h: float, seeds: list[tuple[int, int, float]], sweeps: int) -> np.ndarray:
+    """Upwind eikonal update in four directions. Cells on a diagonal are independent."""
+    if not seeds or not 0 < h < np.inf or not np.all(np.isfinite(v) & (v > 0)):
+        raise ValueError("Travel times require sources, positive spacing and finite positive speeds")
+    nz, nx = v.shape
+    cost = h / v
+    # A sweep only decreases times. Start above every possible path, not
+    # distance / local velocity, which underestimates travel through slow layers.
+    upper = (nx + nz + 1) * cost.max() + max(delay for _, _, delay in seeds)
+    times = np.full((nz + 2, nx + 2), upper, dtype=float)
+    for j, i, delay in seeds:
+        times[j + 1, i + 1] = min(times[j + 1, i + 1], delay)
+    diagonals = []
+    for d in range(nz + nx - 1):
+        j = np.arange(max(0, d - nx + 1), min(nz, d + 1))
+        diagonals.append((j + 1, d - j + 1))
 
-    Solves |grad T| = 1 / v with Gauss-Seidel sweeps alternating along all four diagonal directions
-    (Zhao 2005).  The grid is coarsened by ``stride`` for speed; the result is returned on the coarse grid.
-    """
-    vc = np.ascontiguousarray(v[::stride, ::stride])
-    h = dx * stride
-    nz, nx = vc.shape
-    f = h / vc
-    i0 = sx_km * 1000.0 / dx / stride
-    j0 = sz_km * 1000.0 / dx / stride
-    jj, ii = np.mgrid[0:nz, 0:nx]
-    big = 1e12
-    T = np.hypot(ii - i0, jj - j0) * h / vc
-    T[round(j0), round(i0)] = 0.0
     for _ in range(sweeps):
-        for sj in (1, -1):
-            rows = range(nz) if sj == 1 else range(nz - 1, -1, -1)
-            for si in (1, -1):
-                cols = range(nx) if si == 1 else range(nx - 1, -1, -1)
-                for j in rows:
-                    vert = (T[j - 1] if j > 0 else None) if sj == 1 else T[j + 1] if j < nz - 1 else None
-                    Tj = T[j]
-                    a = Tj.copy() if vert is None else np.minimum(vert, Tj)
-                    fj = f[j]
-                    prev = big
-                    for i in cols:
-                        ni = i + si
-                        side = Tj[ni] if 0 <= ni < nx else big
-                        b = min(side, prev)
-                        aa = a[i]
-                        fh = fj[i]
-                        diff = aa - b
-                        if diff >= fh or -diff >= fh:
-                            t = (min(b, aa)) + fh
-                        else:
-                            t = 0.5 * (aa + b + np.sqrt(2.0 * fh * fh - diff * diff))
-                        Tj[i] = min(Tj[i], t)
-                        prev = Tj[i]
-    return T
+        old = times.copy()
+        for sj, si in ((1, 1), (1, -1), (-1, -1), (-1, 1)):
+            t, f = times[::sj, ::si], cost[::sj, ::si]
+            for j, i in diagonals:
+                a = np.minimum(t[j - 1, i], t[j + 1, i])
+                b = np.minimum(t[j, i - 1], t[j, i + 1])
+                step = f[j - 1, i - 1]
+                diff = np.abs(a - b)
+                root = np.sqrt(np.maximum(0, 2 * step**2 - diff**2))
+                candidate = np.where(diff >= step, np.minimum(a, b) + step, (a + b + root) / 2)
+                t[j, i] = np.minimum(t[j, i], candidate)
+        if np.array_equal(old, times):
+            break
+    return times[1:-1, 1:-1].copy()
 
 
-def _sample_surface(T: np.ndarray, dx: float, stride: int, x_km: float) -> float:
-    xs = np.arange(T.shape[1]) * dx * stride / 1000.0
-    surf = np.minimum(T[0], T[min(1, T.shape[0] - 1)])
-    return float(np.interp(x_km, xs, surf))
-
-
-def _pick_sources(cfg) -> list[dict]:
-    """Representative rupture points (hypocentre and fault ends) with their rupture delays."""
-    out = []
-    for src in cfg.sources:
-        dip = np.radians(src.dip_deg)
-        L = src.fault_length_km
-        vr_factor = max(src.rupture_fraction, 0.1)
-        if L <= 0:
-            pts = [(0.0, 0.0)]
-        elif src.unilateral:
-            pts = [(0.0, 0.0), (L, L)]
-        else:
-            pts = [(0.0, 0.0), (-L / 2, L / 2), (L / 2, L / 2)]
-        for off, dist in pts:
-            x = src.x_km + off * np.cos(dip)
-            z = src.z_km + off * np.sin(dip)
-            i = int(np.clip(round(x * 1000.0 / cfg.dx), 3, cfg.nx - 4))
-            j = int(np.clip(round(z * 1000.0 / cfg.dx), 3, cfg.nz - 4))
-            vr = max(vr_factor * float(cfg.vs[j, i]), 1.0)
-            out.append({"i": i, "j": j, "f0": src.f0, "t_rup": dist * 1000.0 / vr})
-    return out
+def eikonal_times(v: np.ndarray, dx: float, sx_km: float, sz_km: float, sweeps: int = 4, stride: int = 2) -> np.ndarray:
+    """First-arrival times in seconds at stride-spaced nodes, for input speeds in m/s."""
+    if stride < 1 or sweeps < 1 or not 0 < dx < np.inf:
+        raise ValueError("Use positive stride, sweep count and spacing")
+    x = sx_km * 1000 / dx
+    z = sz_km * 1000 / dx
+    if not 0 <= x <= v.shape[1] - 1 or not 0 <= z <= v.shape[0] - 1:
+        raise ValueError("Source must lie on the velocity grid")
+    vc = v[::stride, ::stride]
+    h = dx * stride
+    x, z = x / stride, z / stride
+    # An off-node source takes a nonzero time to reach nearby coarse nodes.
+    if not np.all(np.isfinite(vc) & (vc > 0)):
+        raise ValueError("Velocity must be finite and positive")
+    if np.all(vc == vc[0, 0]):
+        jj, ii = np.indices(vc.shape)
+        return np.hypot(jj - z, ii - x) * h / vc[0, 0]
+    seeds = [
+        (j, i, float(np.hypot(i - x, j - z) * h / vc[j, i]))
+        for j in {int(z), min(int(np.ceil(z)), vc.shape[0] - 1)}
+        for i in {int(x), min(int(np.ceil(x)), vc.shape[1] - 1)}
+    ]
+    return _sweep(vc, h, seeds, sweeps)
 
 
 def theoretical_arrivals(res: SimResult, x_km: float) -> tuple[float, float]:
-    """Earliest P and S first-arrival times at a surface station (eikonal solver, all sub-sources)."""
+    """Modeled surface P/S times with the same finite rupture as the wavefield."""
     cfg = res.config
-    key = id(res)
-    cache = _EIK_CACHE.get(key)
-    if cache is None:
-        cache = []
-        for sub in _pick_sources(cfg):
-            sx, sz = sub["i"] * cfg.dx / 1000.0, sub["j"] * cfg.dx / 1000.0
-            delay = sub["t_rup"] + 0.55 / sub["f0"]
-            cache.append(
-                (
-                    delay,
-                    eikonal_times(cfg.vp, cfg.dx, sx, sz),
-                    eikonal_times(cfg.vs, cfg.dx, sx, sz),
-                )
-            )
-        if len(_EIK_CACHE) > 16:
-            _EIK_CACHE.clear()
-        _EIK_CACHE[key] = cache
-        _EIK_REFS[key] = res
-    tp, ts = np.inf, np.inf
-    for delay, Tp, Ts in cache:
-        tp = min(tp, delay + _sample_surface(Tp, cfg.dx, 2, x_km))
-        ts = min(ts, delay + _sample_surface(Ts, cfg.dx, 2, x_km))
-    return float(tp), float(ts)
-
-
-_EIK_CACHE: dict[int, list] = {}
-_EIK_REFS: dict[int, SimResult] = {}
+    if res.arrival_fields is None:
+        # Retain the illustrative onset offset for the Ricker pulse. It is
+        # distinct from a threshold crossing measured on a receiver trace.
+        seeds = [(s["j"], s["i"], s["t_rup"] + 0.55 / s["f0"])
+                 for s in ElasticSolver.build_sources(cfg)]
+        res.arrival_fields = (
+            _sweep(cfg.vp, cfg.dx, seeds, 4),
+            _sweep(cfg.vs, cfg.dx, seeds, 4),
+        )
+    tp, ts = res.arrival_fields
+    xs = np.arange(cfg.nx) * cfg.dx / 1000.0
+    return float(np.interp(x_km, xs, tp[0])), float(np.interp(x_km, xs, ts[0]))
 
 
 def pick_stations(res: SimResult) -> list[StationPick]:
     """P and S arrival times (ray-traced through the velocity model) and PGV at each station."""
-    spec: PresetSpec = res.config.meta["spec"]
+    spec = res.config.meta.get("spec")
     picks = []
     for k, x in enumerate(res.config.stations_km):
         tp, ts = theoretical_arrivals(res, float(x))
         pgv = float(np.hypot(res.rec_vx[k], res.rec_vz[k]).max())
-        picks.append(StationPick(spec.station_names[k], float(x), tp, ts, pgv))
+        name = spec.station_names[k] if spec and k < len(spec.station_names) else f"ST-{k + 1}"
+        picks.append(StationPick(name, float(x), tp, ts, pgv))
     return picks
 
 
@@ -275,11 +249,22 @@ def reference_velocities(res: SimResult) -> tuple[float, float]:
     return float(np.median(vp[j0:]) / 1000.0), float(np.median(vs[j0:]) / 1000.0)
 
 
+def _farthest(res: SimResult, picks: list[StationPick]) -> StationPick:
+    """Farthest horizontal offset from the primary source."""
+    if not picks:
+        raise ValueError("A station measurement requires at least one receiver")
+    return max(picks, key=lambda p: abs(p.x_km - res.config.sources[0].x_km))
+
+
 def measure(res: SimResult) -> dict:
+    if not res.config.stations_km or not res.config.sources:
+        raise ValueError("Measurement requires at least one station and source")
     picks = pick_stations(res)
     vp, vs = reference_velocities(res)
-    far = picks[-1]
+    far = _farthest(res, picks)
     pgvs = [p.pgv for p in picks]
+    onsets = [observed_onset(res, k) for k in range(len(picks))]
+    end = float(res.t_rec[-1])
     out = {
         "preset": res.config.label,
         "vp_km_s": round(vp, 3),
@@ -287,7 +272,11 @@ def measure(res: SimResult) -> dict:
         "vp_vs_ratio": round(vp / vs, 3),
         "dt_s": res.dt,
         "steps": res.steps,
-        "duration_s": float(res.t_rec[-1]),
+        "duration_s": end,
+        "timing_basis": "modeled P/S with 0.55/f0 source offset",
+        "trace_onset_fraction": 0.06,
+        "far_station": far.name,
+        "far_station_sp_gap_s": round(far.sp_gap, 2),
         "stations": [
             {
                 "name": p.name,
@@ -295,17 +284,23 @@ def measure(res: SimResult) -> dict:
                 "t_p_s": round(p.t_p, 2),
                 "t_s_s": round(p.t_s, 2),
                 "sp_gap_s": round(p.sp_gap, 2),
-                "pgv_rel": p.pgv / max(pgvs),
+                "p_in_window": bool(p.t_p <= end),
+                "s_in_window": bool(p.t_s <= end),
+                "trace_onset_s": float(onset) if np.isfinite(onset) else None,
+                "pgv_rel": p.pgv / max(pgvs) if max(pgvs) else None,
             }
-            for p in picks
+            for p, onset in zip(picks, onsets, strict=True)
         ],
         "far_station_sp_lead_s": round(far.sp_gap, 2),
-        "pgv_ratio_max_min": round(max(pgvs) / max(min(pgvs), 1e-30), 3),
-        "finite": bool(np.isfinite(res.div).all() and np.isfinite(res.curl).all()),
+        "pgv_ratio_max_min": round(max(pgvs) / min(pgvs), 3) if min(pgvs) > 0 else None,
+        "finite": all(np.isfinite(a).all() for a in (
+            res.div, res.curl, res.vx_snap, res.vz_snap, res.stress,
+            res.rec_vx, res.rec_vz, res.rec_div, res.rec_curl,
+        )),
     }
-    spec: PresetSpec = res.config.meta["spec"]
-    if spec.model == "basin":
-        out["basin_amplification"] = round(picks[1].pgv / max(picks[2].pgv, 1e-30), 3)
+    spec = res.config.meta.get("spec")
+    if spec and spec.model == "basin" and len(picks) >= 3:
+        out["basin_amplification"] = round(picks[1].pgv / picks[2].pgv, 3) if picks[2].pgv else None
     return out
 
 
@@ -319,12 +314,12 @@ def _simulate(preset_id: str, overrides_key: tuple, snapshots: int) -> SimResult
 
 
 def simulate(preset_id: str, overrides: dict | None = None, snapshots: int = 60) -> SimResult:
-    key = tuple(sorted((k, round(float(v), 4)) for k, v in (overrides or {}).items() if v is not None))
+    key = tuple(sorted((k, float(v)) for k, v in (overrides or {}).items() if v is not None))
     return _simulate(preset_id, key, snapshots)
 
 
 def snapshot_index(res: SimResult, t: float) -> int:
-    return int(np.clip(np.searchsorted(res.times, t), 0, len(res.times) - 1))
+    return int(np.argmin(np.abs(res.times - t)))
 
 
 # --------------------------------------------------------------------------- drawing helpers
@@ -432,6 +427,7 @@ def draw_seismograms(
     def tx(t: float) -> float:
         return tx0 + (tx1 - tx0) * t / t_end
 
+    maximum = max(q.pgv for q in picks)
     for k, p in enumerate(picks):
         cy = y0 + rowh * (k + 0.5)
         amp = rowh * 0.42
@@ -449,7 +445,7 @@ def draw_seismograms(
         if len(played) > 1:
             draw.line(played, fill=(120, 240, 255, 255), width=1)
         for tp, col, lab in ((p.t_p, CYAN, "P"), (p.t_s, CRIMSON, "S")):
-            if np.isfinite(tp):
+            if 0 <= tp <= t_end:
                 xx = tx(tp)
                 draw.line([(xx, cy - amp - 1), (xx, cy + amp + 1)], fill=col + (230,))
                 draw.text((xx + 2, cy - amp - fs - 1), lab, font=font(fs, True), fill=col + (255,))
@@ -463,7 +459,7 @@ def draw_seismograms(
         )
         draw.text(
             (x1 - 6, cy + fs * 0.7),
-            f"PGV {p.pgv / max(q.pgv for q in picks) * 100:3.0f}%",
+            f"PGV {p.pgv / maximum * 100:3.0f}%" if maximum else "PGV n/a",
             font=font(fs),
             fill=MUTED,
             anchor="rm",
@@ -475,20 +471,19 @@ def draw_seismograms(
 
 def _hud_items(res: SimResult, picks: list[StationPick], t_now: float) -> list[tuple[str, str, tuple]]:
     vp, vs = reference_velocities(res)
-    far = picks[-1]
-    pgv_max = max(p.pgv for p in picks)
+    far = _farthest(res, picks)
     items = [
         ("t", f"{t_now:5.1f} s", TEXT),
         ("Vp", f"{vp:.2f} km/s", CYAN),
         ("Vs", f"{vs:.2f} km/s", CRIMSON),
-        ("PGV", f"{pgv_max * 1e9:.2f}", AMBER),
+        ("Model", far.name.split()[0], AMBER),
     ]
     if t_now < far.t_p:
-        items.append(("EEW", "waiting for P", MUTED))
+        items.append(("P in", f"{far.t_p - t_now:4.1f} s", MUTED))
     elif t_now < far.t_s:
-        items.append((f"EEW {far.name.split()[0]}", f"S in {far.t_s - t_now:4.1f} s", AMBER))
+        items.append(("S in", f"{far.t_s - t_now:4.1f} s", AMBER))
     else:
-        items.append(("S-P lead", f"{far.sp_gap:4.1f} s", AMBER))
+        items.append(("S-P gap", f"{far.sp_gap:4.1f} s", AMBER))
     return items
 
 
@@ -591,6 +586,7 @@ def render_demo_gif(
     frames_per_preset: int = 40,
 ) -> Path:
     """Animated GIF of live P/S propagation (early-warning race) and basin resonance."""
+    _gif.validate(frames_per_preset * len(presets), fps)
     frames: list[Image.Image] = []
     for pid in presets:
         res = simulate(pid, None, 60)
@@ -598,15 +594,5 @@ def render_demo_gif(
         for k in idx:
             panel = render_panel(pid, t=float(res.times[k]), width=width * 2, height=height * 2)
             frames.append(panel.resize((width, height), Image.Resampling.LANCZOS))
-    path = Path(out)
-    path.parent.mkdir(parents=True, exist_ok=True)
     pal = [f.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for f in frames]
-    pal[0].save(
-        path,
-        save_all=True,
-        append_images=pal[1:],
-        duration=int(1000 / fps),
-        loop=0,
-        optimize=True,
-    )
-    return path
+    return _gif.save(out, pal, fps)
